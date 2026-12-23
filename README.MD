@@ -130,7 +130,7 @@ export ABUSEIPDB_API_KEY="votre_cle_api_ici"
 
 Vous pouvez également fournir directement la clé avec l'option `--api-key`.
 
-> **Note :** En l'absence de clé API, NetTracer fonctionne normalement, mais sans les informations de réputation AbuseIPDB.
+> **Note :** En l'absence de clé API, NetTracer fonctionne normalement, mais sans les informations de réputation AbuseIPDB : les IP sont affichées « Non vérifié » et la colonne `score` du CSV reste vide. Il en va de même si l'API ne répond pas ; NetTracer réessaie alors au bout de 5 minutes. Les IP non vérifiées sont masquées par `--min-score`.
 
 ---
 

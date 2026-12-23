@@ -65,9 +65,15 @@ def find_geoip_db() -> Optional[Path]:
 
 DB_CACHE_PATH = get_data_dir() / CACHE_DB_NAME
 CACHE_TTL_HOURS = 24
+RETRY_DELAY_SECONDS = 300
+
+NO_KEY = "No Key"
+API_ERROR = "API Error"
 
 ip_queue = Queue()
 pending_ips = set()
+# IP dont la vérification a échoué -> heure à partir de laquelle réessayer
+failed_ips: dict[str, float] = {}
 
 geoip_reader = None
 _geoip_path = find_geoip_db()
@@ -102,6 +108,9 @@ def get_cached_reputation(ip: str):
     )
     row = cursor.fetchone()
     conn.close()
+    # Les anciennes versions enregistraient les échecs avec un score de 0.
+    if row and row[1] in (NO_KEY, API_ERROR):
+        return None, None
     if row and (time.time() - row[2] < CACHE_TTL_HOURS * 3600):
         return row[0], row[1]
     return None, None
@@ -118,9 +127,10 @@ def save_cached_reputation(ip: str, score: int, usage_type: str):
     conn.close()
 
 
-def fetch_abuseipdb_score(ip: str, api_key: str) -> tuple[int, str]:
+def fetch_abuseipdb_score(ip: str, api_key: str) -> tuple[Optional[int], str]:
+    """Retourne (score, type d'usage), avec un score None si l'IP n'a pas pu être vérifiée."""
     if not api_key:
-        return 0, "No Key"
+        return None, NO_KEY
     url = "https://api.abuseipdb.com/api/v2/check"
     headers = {"Accept": "application/json", "Key": api_key}
     try:
@@ -132,12 +142,12 @@ def fetch_abuseipdb_score(ip: str, api_key: str) -> tuple[int, str]:
         )
         if res.status_code == 200:
             data = res.json().get("data", {})
-            return data.get("abuseConfidenceScore", 0), data.get(
+            return data.get("abuseConfidenceScore"), data.get(
                 "usageType", "Unknown"
             )
     except Exception:
         pass
-    return 0, "API Error"
+    return None, API_ERROR
 
 
 def reputation_worker(api_key: str):
@@ -148,7 +158,11 @@ def reputation_worker(api_key: str):
         score, usage = get_cached_reputation(ip)
         if score is None:
             score, usage = fetch_abuseipdb_score(ip, api_key)
-            save_cached_reputation(ip, score, usage)
+            if score is None:
+                failed_ips[ip] = time.time() + RETRY_DELAY_SECONDS
+            else:
+                save_cached_reputation(ip, score, usage)
+                failed_ips.pop(ip, None)
         pending_ips.discard(ip)
         ip_queue.task_done()
 
@@ -181,7 +195,9 @@ def get_geoip_info(ip_str: str) -> str:
         return "🌐 Inconnu"
 
 
-def format_reputation(score: Optional[int]) -> str:
+def format_reputation(score: Optional[int], failed: bool = False) -> str:
+    if score is None and failed:
+        return "[dim]Non vérifié[/dim]"
     if score is None:
         return "[dim]Analyse...[/dim]"
     if score == 0:
@@ -229,7 +245,11 @@ def get_active_connections(
             continue
 
         score, _ = get_cached_reputation(r_host)
-        if score is None and r_host not in pending_ips:
+        if (
+            score is None
+            and r_host not in pending_ips
+            and time.time() >= failed_ips.get(r_host, 0)
+        ):
             pending_ips.add(r_host)
             ip_queue.put(r_host)
 
@@ -320,7 +340,7 @@ def monitor(
                 c["r_host"],
                 str(c["r_port"]),
                 c["geo"],
-                format_reputation(c["score"]),
+                format_reputation(c["score"], c["r_host"] in failed_ips),
                 c["status"],
             )
         return table
