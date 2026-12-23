@@ -3,9 +3,11 @@ import ipaddress
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from queue import Queue
 from typing import Optional
 
@@ -20,25 +22,70 @@ from rich.table import Table
 app = typer.Typer(
     help="NetTracer - Moniteur de sockets temps réel avec GeoIP & Threat Intel."
 )
+
+IS_WINDOWS = sys.platform == "win32"
+
+if IS_WINDOWS:
+    # Sortie redirigée : Windows utilise cp1252 par défaut, qui ne sait pas
+    # encoder les emojis ni les bordures du tableau.
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+
 console = Console()
 
 # --- CONFIGURATION & CACHE ---
-GEOIP_DB_PATH = "GeoLite2-City.mmdb"
-DB_CACHE_PATH = "nettracer_cache.db"
+GEOIP_DB_NAME = "GeoLite2-City.mmdb"
+CACHE_DB_NAME = "nettracer_cache.db"
+
+
+def get_data_dir() -> Path:
+    """Dossier des données : %LOCALAPPDATA%\\NetTracer sous Windows, sinon le dossier courant.
+
+    Un terminal administrateur Windows s'ouvre dans System32 : il ne faut pas
+    y écrire le cache.
+    """
+    if not IS_WINDOWS:
+        return Path(".")
+    base = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+    return Path(base) / "NetTracer"
+
+
+def find_geoip_db() -> Optional[Path]:
+    """Cherche la base GeoIP : dossier courant, à côté de l'exécutable, puis données."""
+    candidates = [Path(".")]
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).parent)
+    candidates.append(get_data_dir())
+    for folder in candidates:
+        if (folder / GEOIP_DB_NAME).is_file():
+            return folder / GEOIP_DB_NAME
+    return None
+
+
+DB_CACHE_PATH = get_data_dir() / CACHE_DB_NAME
 CACHE_TTL_HOURS = 24
+RETRY_DELAY_SECONDS = 300
+
+NO_KEY = "No Key"
+API_ERROR = "API Error"
 
 ip_queue = Queue()
 pending_ips = set()
+# IP dont la vérification a échoué -> heure à partir de laquelle réessayer
+failed_ips: dict[str, float] = {}
 
 geoip_reader = None
-if os.path.exists(GEOIP_DB_PATH):
+_geoip_path = find_geoip_db()
+if _geoip_path:
     try:
-        geoip_reader = geoip2.database.Reader(GEOIP_DB_PATH)
+        geoip_reader = geoip2.database.Reader(_geoip_path)
     except Exception:
         pass
 
 
 def init_sqlite_cache():
+    DB_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_CACHE_PATH)
     cursor = conn.cursor()
     cursor.execute(
@@ -61,6 +108,9 @@ def get_cached_reputation(ip: str):
     )
     row = cursor.fetchone()
     conn.close()
+    # Les anciennes versions enregistraient les échecs avec un score de 0.
+    if row and row[1] in (NO_KEY, API_ERROR):
+        return None, None
     if row and (time.time() - row[2] < CACHE_TTL_HOURS * 3600):
         return row[0], row[1]
     return None, None
@@ -77,9 +127,10 @@ def save_cached_reputation(ip: str, score: int, usage_type: str):
     conn.close()
 
 
-def fetch_abuseipdb_score(ip: str, api_key: str) -> tuple[int, str]:
+def fetch_abuseipdb_score(ip: str, api_key: str) -> tuple[Optional[int], str]:
+    """Retourne (score, type d'usage), avec un score None si l'IP n'a pas pu être vérifiée."""
     if not api_key:
-        return 0, "No Key"
+        return None, NO_KEY
     url = "https://api.abuseipdb.com/api/v2/check"
     headers = {"Accept": "application/json", "Key": api_key}
     try:
@@ -91,12 +142,12 @@ def fetch_abuseipdb_score(ip: str, api_key: str) -> tuple[int, str]:
         )
         if res.status_code == 200:
             data = res.json().get("data", {})
-            return data.get("abuseConfidenceScore", 0), data.get(
+            return data.get("abuseConfidenceScore"), data.get(
                 "usageType", "Unknown"
             )
     except Exception:
         pass
-    return 0, "API Error"
+    return None, API_ERROR
 
 
 def reputation_worker(api_key: str):
@@ -107,7 +158,11 @@ def reputation_worker(api_key: str):
         score, usage = get_cached_reputation(ip)
         if score is None:
             score, usage = fetch_abuseipdb_score(ip, api_key)
-            save_cached_reputation(ip, score, usage)
+            if score is None:
+                failed_ips[ip] = time.time() + RETRY_DELAY_SECONDS
+            else:
+                save_cached_reputation(ip, score, usage)
+                failed_ips.pop(ip, None)
         pending_ips.discard(ip)
         ip_queue.task_done()
 
@@ -124,6 +179,9 @@ def is_private_ip(ip_str: str) -> bool:
 def get_country_flag(code: str) -> str:
     if not code or len(code) != 2:
         return "🌐"
+    if IS_WINDOWS:
+        # Les polices Windows n'ont pas de glyphes de drapeaux.
+        return code.upper()
     return chr(ord(code[0].upper()) + 127397) + chr(ord(code[1].upper()) + 127397)
 
 
@@ -137,7 +195,9 @@ def get_geoip_info(ip_str: str) -> str:
         return "🌐 Inconnu"
 
 
-def format_reputation(score: Optional[int]) -> str:
+def format_reputation(score: Optional[int], failed: bool = False) -> str:
+    if score is None and failed:
+        return "[dim]Non vérifié[/dim]"
     if score is None:
         return "[dim]Analyse...[/dim]"
     if score == 0:
@@ -156,8 +216,9 @@ def get_active_connections(
     try:
         connections = psutil.net_connections(kind="inet")
     except psutil.AccessDenied:
+        rights = "administrateur" if IS_WINDOWS else "root/sudo"
         console.print(
-            "[bold red]Erreur: Droits root/sudo requis pour lister les PIDs.[/bold red]"
+            f"[bold red]Erreur: Droits {rights} requis pour lister les PIDs.[/bold red]"
         )
         raise typer.Exit(1)
 
@@ -184,7 +245,11 @@ def get_active_connections(
             continue
 
         score, _ = get_cached_reputation(r_host)
-        if score is None and r_host not in pending_ips:
+        if (
+            score is None
+            and r_host not in pending_ips
+            and time.time() >= failed_ips.get(r_host, 0)
+        ):
             pending_ips.add(r_host)
             ip_queue.put(r_host)
 
@@ -205,6 +270,23 @@ def get_active_connections(
         )
 
     return results
+
+
+CSV_FIELDS = ["pid", "process", "r_host", "r_port", "geo", "score", "status"]
+
+
+def append_csv(path: str, conns: list[dict]):
+    file_exists = os.path.exists(path)
+    # Excel sous Windows a besoin du BOM pour reconnaître l'UTF-8
+    # (Python ne l'écrit qu'en début de fichier, même en mode ajout).
+    encoding = "utf-8-sig" if IS_WINDOWS else "utf-8"
+    with open(path, "a", newline="", encoding=encoding) as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow(["timestamp", *CSV_FIELDS])
+        now = datetime.now().isoformat()
+        for c in conns:
+            writer.writerow([now, *(c[field] for field in CSV_FIELDS)])
 
 
 # --- COMMANDES CLI ---
@@ -258,7 +340,7 @@ def monitor(
                 c["r_host"],
                 str(c["r_port"]),
                 c["geo"],
-                format_reputation(c["score"]),
+                format_reputation(c["score"], c["r_host"] in failed_ips),
                 c["status"],
             )
         return table
@@ -271,36 +353,7 @@ def monitor(
 
                 # Export CSV au fil de l'eau si demandé
                 if export_csv and conns:
-                    file_exists = os.path.exists(export_csv)
-                    with open(export_csv, "a", newline="") as f:
-                        writer = csv.writer(f)
-                        if not file_exists:
-                            writer.writerow(
-                                [
-                                    "timestamp",
-                                    "pid",
-                                    "process",
-                                    "r_host",
-                                    "r_port",
-                                    "geo",
-                                    "score",
-                                    "status",
-                                ]
-                            )
-                        now = datetime.now().isoformat()
-                        for c in conns:
-                            writer.writerow(
-                                [
-                                    now,
-                                    c["pid"],
-                                    c["process"],
-                                    c["r_host"],
-                                    c["r_port"],
-                                    c["geo"],
-                                    c["score"],
-                                    c["status"],
-                                ]
-                            )
+                    append_csv(export_csv, conns)
 
                 live.update(generate_table())
     except KeyboardInterrupt:

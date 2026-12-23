@@ -3,7 +3,7 @@
 **NetTracer** est un outil de surveillance réseau en ligne de commande (CLI/TUI) écrit en Python. Inspiré du Moniteur de ressources Windows, il permet de visualiser en temps réel les sockets réseau actifs, de les mapper aux processus locaux, et de les enrichir instantanément avec de la **géolocalisation IP** et de la **Threat Intelligence (Score d'abus)**.
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
-![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos-lightgrey)
+![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 ---
@@ -37,7 +37,7 @@ nettracer/
 ## 📋 Prérequis
 
 - **Python 3.10+**
-- **Droits d'administration** (root / sudo) — requis par `psutil` pour associer les sockets système aux PID sous Linux et macOS.
+- **Droits d'administration** (root / sudo) — requis par `psutil` pour associer les sockets système aux PID sous Linux et macOS. Facultatifs sous Windows.
 - **Base GeoLite2 City (MaxMind)** — à télécharger et placer à la racine du projet :
 
 ```bash
@@ -74,6 +74,61 @@ pip install -e .
 
 ---
 
+## 🪟 Windows
+
+### Exécutable autonome (sans Python)
+
+Téléchargez `nettracer.exe` depuis la page [Releases](https://github.com/Hash8395/nettracer/releases/latest), puis lancez-le depuis un terminal :
+
+```powershell
+.\nettracer.exe
+```
+
+Pour publier une nouvelle version, poussez un tag `v*` : GitHub Actions teste, compile et publie l'exécutable.
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Les versions de développement sont disponibles dans l'onglet *Actions* (artefact `nettracer-windows` de chaque exécution).
+
+Pour le compiler vous-même, depuis PowerShell :
+
+```powershell
+py -m venv venv
+venv\Scripts\python -m pip install . pyinstaller
+venv\Scripts\pyinstaller --onefile --name nettracer src\nettracer\nettracer.py
+.\dist\nettracer.exe
+```
+
+> L'exécutable n'est pas signé : SmartScreen peut afficher un avertissement au premier lancement.
+
+### Avec Python
+
+```powershell
+py -m venv venv
+venv\Scripts\python -m pip install -e .
+venv\Scripts\nettracer
+```
+
+### Base GeoIP et clé API
+
+```powershell
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\NetTracer"
+curl.exe -L -o "$env:LOCALAPPDATA\NetTracer\GeoLite2-City.mmdb" "https://git.io/GeoLite2-City.mmdb"
+$env:ABUSEIPDB_API_KEY = "votre_cle_api_ici"
+```
+
+### Différences avec Linux et macOS
+
+- Pas de `sudo` : dans les exemples ci-dessous, lancez simplement `nettracer` (ou `.\nettracer.exe`).
+- Le cache est stocké dans `%LOCALAPPDATA%\NetTracer`. La base GeoIP est cherchée dans le dossier courant, à côté de l'exécutable, puis dans ce dossier.
+- Les pays s'affichent avec leur code (`FR France`), car Windows ne sait pas afficher les drapeaux emoji.
+- Windows Terminal est recommandé pour l'affichage.
+
+---
+
 ## 🔑 Configuration AbuseIPDB (optionnel)
 
 Pour obtenir les scores de réputation IP via AbuseIPDB :
@@ -88,7 +143,7 @@ export ABUSEIPDB_API_KEY="votre_cle_api_ici"
 
 Vous pouvez également fournir directement la clé avec l'option `--api-key`.
 
-> **Note :** En l'absence de clé API, NetTracer fonctionne normalement, mais sans les informations de réputation AbuseIPDB.
+> **Note :** En l'absence de clé API, NetTracer fonctionne normalement, mais sans les informations de réputation AbuseIPDB : les IP sont affichées « Non vérifié » et la colonne `score` du CSV reste vide. Il en va de même si l'API ne répond pas ; NetTracer réessaie alors au bout de 5 minutes. Les IP non vérifiées sont masquées par `--min-score`.
 
 ---
 
