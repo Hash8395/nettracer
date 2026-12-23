@@ -78,7 +78,20 @@ pip install -e .
 
 ### Exécutable autonome (sans Python)
 
-Le workflow GitHub Actions **Build** produit un `nettracer.exe` à chaque push : ouvrez la dernière exécution dans l'onglet *Actions* et téléchargez l'artefact `nettracer-windows`.
+Téléchargez `nettracer.exe` depuis la page [Releases](https://github.com/Hash8395/nettracer/releases/latest), puis lancez-le depuis un terminal :
+
+```powershell
+.\nettracer.exe
+```
+
+Pour publier une nouvelle version, poussez un tag `v*` : GitHub Actions teste, compile et publie l'exécutable.
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Les versions de développement sont disponibles dans l'onglet *Actions* (artefact `nettracer-windows` de chaque exécution).
 
 Pour le compiler vous-même, depuis PowerShell :
 
