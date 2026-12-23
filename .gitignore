@@ -1,2 +1,7 @@
 GeoLite2-City.mmdb
 nettracer_cache.db
+build/
+dist/
+*.spec
+__pycache__/
+venv/
